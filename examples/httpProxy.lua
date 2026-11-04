@@ -306,6 +306,10 @@ local RewriteProxyHandler = class.create(ProxyHttpHandler, function(handler, sup
   function handler:addTranspiler(mediaType, commandLine)
     if commandLine then
       local args = strings.split(commandLine, ' +')
+      for i, arg in ipairs(args) do
+        args[i] = Url.decodePercent(arg)
+      end
+      logger:info('registering transpiler "%s"', table.concat(args, '", "'))
       self:addTransformer(mediaType, function(data, _, _)
         if #data == 0 then
           return data
