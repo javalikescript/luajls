@@ -8,7 +8,7 @@ file = {'jls', exclude = {
   'jls/util/Struct.lua',
 }}
 project = "luajls"
-title = "Lua JLS 0.8"
+title = "Lua JLS 0.9"
 description = "luajls documentation"
 full_description = [[
 The luajls library provides abstraction interfaces for general-purpose scripting.
