@@ -4,6 +4,7 @@ local event = require('jls.lang.event')
 local signal = require('jls.lang.signal')
 local system = require('jls.lang.system')
 local Promise = require('jls.lang.Promise')
+local ProcessBuilder = require('jls.lang.ProcessBuilder')
 local HttpServer = require('jls.net.http.HttpServer')
 local HttpMessage = require('jls.net.http.HttpMessage')
 local HttpHeaders = require('jls.net.http.HttpHeaders')
@@ -186,51 +187,6 @@ end
 
 local RewriteProxyHandler = class.create(ProxyHttpHandler, function(handler, super)
 
-  function handler:initialize()
-    super.initialize(self)
-    self.exchanges = {}
-  end
-
-  function handler:getTargetUrl(exchange)
-    local e, o, p = exchange:getRequestArguments()
-    local q = string.match(exchange:getRequest():getTarget(), '^[^%?]*(%?.+)$')
-    local b = base64:decodeSafe(e)
-    if b then
-      logger:fine('rewrite URL is "%s" "%s" "%s" "%s"', b, o, p, q)
-      exchange:setAttribute('base-url', b)
-      return Url.fromString(q and b..p..q or b..p)
-    end
-  end
-
-  local ACCEPTED_ENCODINGS = List.asSet(strings.split('*,identity,deflate,gzip', ','))
-
-  function handler:prepareRequest(exchange, request)
-    exchange:setAttribute('client-request-line', request:formatLine())
-    exchange:setAttribute('client-request-headers', request:getRawHeaders())
-    local l = {}
-    local ae = exchange:getRequest():getHeaderValues('accept-encoding')
-    for _, e in ipairs(ae) do
-      local n = string.lower(HttpHeaders.parseHeaderValue(e))
-      if ACCEPTED_ENCODINGS[n] then
-        table.insert(l, e)
-      end
-    end
-    request:setHeaderValues('accept-encoding', #l > 0 and l or {'identity'})
-    local _, opts = exchange:getRequestArguments()
-    if string.find(opts, 'u', 1, true) then
-      request:setHeader('user-agent', self.userAgent)
-    end
-    request:setHeader('referer')
-    local cookies = request:getHeader('cookie')
-    if type(cookies) == 'table' then
-      for i, v in ipairs(cookies) do
-        if string.match(v, '^rew~') then
-          cookies[i] = string.sub(v, 5)
-        end
-      end
-    end
-  end
-
   local function transformCss(data, base, opts)
     return (string.gsub(data, 'url%(%s*([^%)]+)%)', function(url)
       local c, u = string.match(url, '^%s*([\'"])([^\'"]+)[\'"]%s*$')
@@ -314,6 +270,115 @@ local RewriteProxyHandler = class.create(ProxyHttpHandler, function(handler, sup
     return d
   end
 
+  function handler:initialize()
+    super.initialize(self)
+    self.exchanges = {}
+    self.transformers = {}
+    self:addTransformer('text/html', transformHtml)
+    self:addTransformer('application/xhtml+xml', transformHtml)
+    self:addTransformer('text/css', transformCss)
+    -- text/javascript application/javascript
+  end
+
+  function handler:transform(mediaType, data, base, opts)
+    local t = self.transformers[mediaType]
+    if t then
+      return t(data, base, opts)
+    end
+    return data
+  end
+
+  function handler:addTransformer(mediaType, transformer)
+    local ctr = self.transformers[mediaType]
+    local ntr
+    if ctr then
+      ntr = function(data, base, opts)
+        return Promise.resolve(ctr(data, base, opts)):next(function(d)
+          return transformer(d, base, opts)
+        end)
+      end
+    else
+      ntr = transformer
+    end
+    self.transformers[mediaType] = ntr
+  end
+
+  function handler:addTranspiler(mediaType, commandLine)
+    if commandLine then
+      local args = strings.split(commandLine, ' +')
+      self:addTransformer(mediaType, function(data, _, _)
+        if #data == 0 then
+          return data
+        end
+        local pos = StreamHandler.promise(StreamHandler.buffer())
+        logger:fine('rewrite "%s" executing "%s"', mediaType, commandLine)
+        local st, phOrErr = ProcessBuilder.stream(pos, args)
+        if not st then
+          logger:warn('rewrite "%s" execution "%s" failed due to %s', mediaType, commandLine, phOrErr)
+          return data
+        end
+        StreamHandler.fill(st, data)
+        return pos:getPromise():next(function()
+          local r = pos:getStreamHandler():getBuffer()
+          if not r or #r == 0 then
+            return Promise.reject('The output is empty')
+          end
+          logger:info('rewrite "%s" executed "%s" #%l -> #%l', mediaType, commandLine, data, r)
+          return r
+        end):catch(function(reason)
+          logger:warn('rewrite "%s" execution "%s" failed due to %s', mediaType, commandLine, reason)
+          return data
+        end)
+      end)
+    end
+  end
+
+  function handler:getTargetUrl(exchange)
+    local tu = exchange:getAttribute('target-url')
+    if tu then
+      return tu
+    end
+    local e, o, p = exchange:getRequestArguments()
+    local q = string.match(exchange:getRequest():getTarget(), '^[^%?]*(%?.+)$')
+    local b = base64:decodeSafe(e)
+    if b then
+      logger:fine('rewrite URL is "%s" "%s" "%s" "%s"', b, o, p, q)
+      exchange:setAttribute('base-url', b)
+      local u = Url.fromString(q and b..p..q or b..p)
+      exchange:setAttribute('target-url', u)
+      return u
+    end
+  end
+
+  local ACCEPTED_ENCODINGS = List.asSet(strings.split('*,identity,deflate,gzip', ','))
+
+  function handler:prepareRequest(exchange, request)
+    exchange:setAttribute('client-request-line', request:formatLine())
+    exchange:setAttribute('client-request-headers', request:getRawHeaders())
+    local l = {}
+    local ae = exchange:getRequest():getHeaderValues('accept-encoding')
+    for _, e in ipairs(ae) do
+      local n = string.lower(HttpHeaders.parseHeaderValue(e))
+      if ACCEPTED_ENCODINGS[n] then
+        table.insert(l, e)
+      end
+    end
+    request:setHeaderValues('accept-encoding', #l > 0 and l or {'identity'})
+    local _, opts = exchange:getRequestArguments()
+    if string.find(opts, 'u', 1, true) then
+      request:setHeader('user-agent', self.userAgent)
+    end
+    request:setHeader('referer')
+    local cookies = request:getHeader('cookie')
+    if type(cookies) == 'table' then
+      for i, v in ipairs(cookies) do
+        if string.match(v, '^rew~') then
+          cookies[i] = string.sub(v, 5)
+        end
+      end
+    end
+  end
+
   function handler:adaptResponseStreamHandler(exchange, sh)
     local response = exchange:getResponse()
     local resRawHeaders = response:getRawHeaders()
@@ -340,13 +405,8 @@ local RewriteProxyHandler = class.create(ProxyHttpHandler, function(handler, sup
       cookies[i] = w
     end
     response:setHeader('set-cookie', cookies)
-    local transform
     local contentType = response:getContentType()
-    if contentType == 'text/html' or contentType == 'application/xhtml+xml' then
-      transform = transformHtml
-    elseif contentType == 'text/css' then
-      transform = transformCss
-    end
+    local transform = self.transformers[contentType]
     if not transform then
       return sh
     end
@@ -357,37 +417,39 @@ local RewriteProxyHandler = class.create(ProxyHttpHandler, function(handler, sup
         return sh:onError(err)
       end
       if data then
-        local d = transform(data, base, opts)
-        logger:fine('transformed %s length %l -> %l', contentType, data, d)
-        logger:finest('transformed to %s', d)
-        local l = #d
-        response:setContentLength(l)
-        if self.record and self.record > 0 then
-          local reqLine = exchange:getAttribute('client-request-line') or exchange:getRequest():formatLine()
-          local reqRawHeaders = exchange:getAttribute('client-request-headers') or exchange:getRequest():getRawHeaders()
-          local bu = exchange:getAttribute('base-url')
-          table.insert(self.exchanges, {
-            b = bu,
-            req = {l = reqLine, h = reqRawHeaders},
-            res = {l = response:formatLine(), h = resRawHeaders, b = data}
-          })
-          local n = #self.exchanges
-          if n > self.record then
-            self.exchanges = table.move(self.exchanges, n - self.record + 1, n, 1, {})
-          end
-        end
-        if l > Http1.BODY_BLOCK_SIZE then
-          local pt = {}
-          for value in strings.parts(d, Http1.BODY_BLOCK_SIZE) do
-            local p = sh:onData(value)
-            if p ~= nil then
-              table.insert(pt, p)
+        return Promise.resolve(transform(data, base, opts)):next(function(d)
+          logger:info('transformed %s as %s length %l -> %l', exchange:getAttribute('target-url'), contentType, data, d)
+          logger:fine('transformed %s length %l -> %l', contentType, data, d)
+          logger:finest('transformed to %s', d)
+          local l = #d
+          response:setContentLength(l)
+          if self.record and self.record > 0 then
+            local reqLine = exchange:getAttribute('client-request-line') or exchange:getRequest():formatLine()
+            local reqRawHeaders = exchange:getAttribute('client-request-headers') or exchange:getRequest():getRawHeaders()
+            local bu = exchange:getAttribute('base-url')
+            table.insert(self.exchanges, {
+              b = bu,
+              req = {l = reqLine, h = reqRawHeaders},
+              res = {l = response:formatLine(), h = resRawHeaders, b = data}
+            })
+            local n = #self.exchanges
+            if n > self.record then
+              self.exchanges = table.move(self.exchanges, n - self.record + 1, n, 1, {})
             end
           end
-          return Promise.all(pt)
-        elseif l > 0 then
-          return sh:onData(d)
-        end
+          if l > Http1.BODY_BLOCK_SIZE then
+            local pt = {}
+            for value in strings.parts(d, Http1.BODY_BLOCK_SIZE) do
+              local p = sh:onData(value)
+              if p ~= nil then
+                table.insert(pt, p)
+              end
+            end
+            return Promise.all(pt)
+          elseif l > 0 then
+            return sh:onData(d)
+          end
+        end)
       else
         return sh:onData()
       end
@@ -494,6 +556,14 @@ local CONFIG_SCHEMA = {
           title = 'The user agent to use when rewriting',
           type = 'string'
         },
+        css = {
+          title = 'CSS transpiler',
+          type = 'string',
+        },
+        js = {
+          title = 'JS transpiler',
+          type = 'string',
+        },
       }
     },
     proxy = {
@@ -598,6 +668,8 @@ httpServer:bind(config.server.address, config.server.port):next(function()
       end)
 
     local proxyHandler = RewriteProxyHandler:new()
+    proxyHandler:addTranspiler('text/css', config.rewrite.css)
+    proxyHandler:addTranspiler('text/javascript', config.rewrite.js)
     local userAgent = config.rewrite['user-agent']
     if userAgent == 'android-11' then
       proxyHandler.userAgent = 'Mozilla/5.0 (Linux; Android 11; Pixel 4) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.210 Mobile Safari/537.36'
