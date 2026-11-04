@@ -23,6 +23,10 @@ return require('jls.lang.class').create(StreamHandler.WrappedStreamHandler, func
     self.size = 0
   end
 
+  function promiseStreamHandler:getSize()
+    return self.size
+  end
+
   -- Returns a Promise that resolves once the stream ends.
   -- @treturn jls.lang.Promise a promise that resolves once the stream ends.
   function promiseStreamHandler:getPromise()
@@ -36,10 +40,10 @@ return require('jls.lang.class').create(StreamHandler.WrappedStreamHandler, func
     else
       if Promise:isInstance(result) then
         result:next(function()
-          self.promiseCallback(nil, self.size)
+          self.promiseCallback(nil, self)
         end)
       else
-        self.promiseCallback(nil, self.size)
+        self.promiseCallback(nil, self)
       end
     end
     return result

@@ -42,8 +42,10 @@ function Test_decode_stream_error()
   cipher = Codec.getInstance('cipher', 'aes128', 'secret2')
   local dsh = cipher:decodeStream(bsh)
   BufferedStreamHandler.fill(dsh, es)
-  local ds, err = bsh:getBuffer()
-  lu.assertNil(ds)
+  local status, err = pcall(function()
+    bsh:getBuffer()
+  end)
+  lu.assertFalse(status)
   lu.assertNotNil(err)
 end
 

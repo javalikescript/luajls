@@ -30,6 +30,7 @@ return require('jls.lang.class').create(StreamHandler.WrappedStreamHandler, func
   end
 
   function blockStreamHandler:getBuffer()
+    self:throwError()
     return self.buffer:toString()
   end
 

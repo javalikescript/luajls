@@ -114,6 +114,7 @@ StreamHandler.WrappedStreamHandler = class.create(StreamHandler, function(wrappe
   function wrappedStreamHandler:initialize(handler)
     super.initialize(self)
     self:setStreamHandler(handler)
+    self.lastError = nil
   end
 
   function wrappedStreamHandler:getStreamHandler()
@@ -134,7 +135,14 @@ StreamHandler.WrappedStreamHandler = class.create(StreamHandler, function(wrappe
   end
 
   function wrappedStreamHandler:onError(err)
+    self.lastError = err or 'N/A'
     self.handler:onError(err)
+  end
+
+  function wrappedStreamHandler:throwError()
+    if self.lastError then
+      error(self.lastError)
+    end
   end
 
   function wrappedStreamHandler:close()
@@ -287,13 +295,17 @@ end
 function StreamHandler.toFile(...)
   return require('jls.io.streams.FileStreamHandler'):new(...)
 end
+--- Creates a FileDescriptorStreamHandler that allows to write a stream to a file descriptor.
+-- @tparam jls.io.FileDescriptor file The file descriptor to write to
+-- @treturn StreamHandler a StreamHandler.
+function StreamHandler.toFileDescriptor(...)
+  return require('jls.io.streams.FileDescriptorStreamHandler'):new(...)
+end
 --- Returns a Promise that resolves once the stream ends.
 -- @tparam[opt] StreamHandler handler the handler to wrap
--- @treturn jls.lang.Promise a promise that resolves once the stream ends.
 -- @treturn StreamHandler a StreamHandler.
 function StreamHandler.promise(...)
-  local sh = require('jls.io.streams.PromiseStreamHandler'):new(...)
-  return sh:getPromise(), sh
+  return require('jls.io.streams.PromiseStreamHandler'):new(...)
 end
 --- Creates a StreamHandler with a `read()` method.
 -- Each call to `read` returns a promise that resolves to the next available data or nil if the stream ended.

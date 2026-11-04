@@ -70,6 +70,7 @@ return require('jls.lang.class').create(StreamHandler.WrappedStreamHandler, func
   end
 
   function delayedStreamHandler:getBuffer()
+    self:throwError()
     return self.buffer:toString()
   end
 

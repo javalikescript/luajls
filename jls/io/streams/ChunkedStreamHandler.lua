@@ -67,6 +67,7 @@ return require('jls.lang.class').create(StreamHandler.WrappedStreamHandler, func
   end
 
   function chunkedStreamHandler:getBuffer()
+    self:throwError()
     return self.buffer
   end
 
