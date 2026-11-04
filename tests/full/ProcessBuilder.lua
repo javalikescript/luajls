@@ -9,6 +9,10 @@ local loader = require('jls.lang.loader')
 local Pipe = loader.tryRequire('jls.io.Pipe')
 local File = require('jls.io.File')
 local FileDescriptor = require('jls.io.FileDescriptor')
+local StringBuffer = require('jls.lang.StringBuffer')
+local Promise = require('jls.lang.Promise')
+local class = require('jls.lang.class')
+local StreamHandler = require('jls.io.StreamHandler')
 local loop = require('jls.lang.loopWithTimeout')
 
 local logger = require('jls.lang.logger')
@@ -51,6 +55,24 @@ function Test_pipe_redirect()
   end
   lu.assertStrContains(outputData, text)
   --lu.assertEquals(ph:isAlive(), false)
+end
+
+function Test_stream()
+  if not Pipe then
+    print('/!\\ skipping pipe IO redirect test')
+    lu.success()
+  end
+  local pos = StreamHandler.promise(StreamHandler.buffer())
+  local is = ProcessBuilder.stream(pos, LUA_PATH, '-e', 'local s = io.read("a"); io.write("--"..s.."--")')
+  StreamHandler.fill(is, 'Hello')
+  local s
+  pos:getPromise():next(function()
+    s = pos:getStreamHandler():getBuffer()
+  end)
+  if not loop() then
+    lu.fail('Timeout reached')
+  end
+  lu.assertEquals(s, '--Hello--')
 end
 
 function Test_env()

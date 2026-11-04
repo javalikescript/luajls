@@ -165,4 +165,44 @@ return require('jls.lang.class').create(function(processBuilder)
     return processHandle, err
   end
 
+end, function(ProcessBuilder)
+
+  local loader = require('jls.lang.loader')
+
+  loader.lazyMethod(ProcessBuilder, 'stream', function(Pipe, StreamHandler)
+    return function(stream, ...)
+      local pb = ProcessBuilder:new(...)
+      local po = Pipe:new()
+      local pi = Pipe:new()
+      pb:setRedirectOutput(po)
+      pb:setRedirectInput(pi)
+      local readCallback = StreamHandler.ensureCallback(stream)
+      local ph, err = pb:start()
+      if not ph then
+        po:close()
+        pi:close()
+        readCallback(err)
+        return nil, err
+      end
+      po:readStart(function(e, d)
+        if e then
+          readCallback(e)
+        elseif d then
+          readCallback(nil, d)
+        end
+      end)
+      ph:ended():next(function(c)
+        po:readStop()
+        po:close()
+        pi:close()
+        if c == 0 then
+          readCallback()
+        else
+          readCallback('error code '..tostring(c))
+        end
+      end)
+      return StreamHandler.toFileDescriptor(pi), ph
+    end
+  end, 'jls.io.Pipe', 'jls.io.StreamHandler')
+
 end)
