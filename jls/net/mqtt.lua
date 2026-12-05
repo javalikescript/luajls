@@ -155,6 +155,12 @@ local MqttClientBase = class.create(function(mqttClientBase)
   function mqttClientBase:initialize(tcp)
     logger:finer('initialize(...)')
     self.tcpClient = tcp
+    self.packetId = 0
+  end
+
+  function mqttClientBase:nextPacketId()
+    self.packetId = (self.packetId + 1) % 0xffff
+    return self.packetId
   end
 
   function mqttClientBase:getClientId()
@@ -333,7 +339,6 @@ local MqttClient = class.create(MqttClientBase, function(mqttClient, super)
     logger:finer('initialize(...)')
     options = options or {}
     self.keepAlive = 30
-    self.packetId = 0
     self.regPacketIds = {}
     if type(options.clientId) == 'string' then
       self.clientId = options.clientId
@@ -344,11 +349,6 @@ local MqttClient = class.create(MqttClientBase, function(mqttClient, super)
       self.keepAlive = options.keepAlive
     end
     super.initialize(self, TcpSocket:new())
-  end
-
-  function mqttClient:nextPacketId()
-    self.packetId = (self.packetId + 1) % 0xffff
-    return self.packetId
   end
 
   --- Connects this MQTT client.
@@ -438,13 +438,17 @@ local MqttClient = class.create(MqttClientBase, function(mqttClient, super)
   --- Called when a message has been published on a subscribed topic.
   -- @tparam string topicName The name of the topic.
   -- @tparam string payload The message payload.
-  function mqttClient:onMessage(topicName, payload)
+  -- @tparam number qos The quality of service.
+  -- @tparam boolean retain true if the message is a retained message.
+  -- @tparam boolean dup true if the message is a duplicate delivery.
+  -- @tparam number packetId The packet identifier.
+  function mqttClient:onMessage(topicName, payload, qos, retain, dup, packetId)
     logger:info('onMessage("%s", "%s")', topicName, payload)
   end
 
   function mqttClient:onPublish(topicName, payload, qos, retain, dup, packetId)
     logger:finer('onPublish("%s", "%s")', topicName, payload)
-    self:onMessage(topicName, payload)
+    self:onMessage(topicName, payload, qos, retain, dup, packetId)
   end
 
   function mqttClient:ping()
@@ -570,6 +574,21 @@ local MqttClientServer = class.create(MqttClientBase, function(mqttClientServer,
     })
   end
 
+  function mqttClientServer:publishRetained(topicFilter, qos)
+    local pattern = topicFilterToPattern(topicFilter)
+    logger:finer('publishRetained("%s", qos: %s) "%s"', topicFilter, qos, pattern)
+    for topicName, message in pairs(self.server:getRetainedMessages()) do
+      if string.match(topicName, pattern) then
+        local messageQos = math.min(message.qos or 0, qos or 0)
+        local packetId = 0
+        if messageQos > 0 then
+          packetId = self:nextPacketId()
+        end
+        super.publish(self, topicName, message.payload, messageQos, true, false, packetId)
+      end
+    end
+  end
+
   function mqttClientServer:onUnsubscribe(topicFilter)
     local pattern = topicFilterToPattern(topicFilter)
     logger:finer('onUnsubscribe("%s") "%s"', topicFilter, pattern)
@@ -616,15 +635,23 @@ local MqttClientServer = class.create(MqttClientBase, function(mqttClientServer,
       local packetId = decodeUInt16(data, offset)
       offset = offset + 2
       local topicFilter
+      local subscriptions = {}
       local returnCodes = ''
       while offset < offsetEnd do
         topicFilter, offset = decodeData(data, offset)
-        local qos = string.byte(data, offset)
+        local qos = math.min(string.byte(data, offset), 2)
         offset = offset + 1
         self:onSubscribe(topicFilter, qos)
-        returnCodes = returnCodes..string.char(SUBSCRIBE_CODE.SUCCESS_QOS_0)
+        table.insert(subscriptions, {
+          topicFilter = topicFilter,
+          qos = qos,
+        })
+        returnCodes = returnCodes..string.char(qos)
       end
       self:writePacket(CONTROL_PACKET_TYPE.SUBACK, encodeUInt16(packetId)..returnCodes)
+      for _, subscription in ipairs(subscriptions) do
+        self:publishRetained(subscription.topicFilter, subscription.qos)
+      end
     elseif packetType == CONTROL_PACKET_TYPE.UNSUBSCRIBE then
       local offsetEnd = offset + len
       local packetId = decodeUInt16(data, offset)
@@ -668,6 +695,7 @@ local MqttServer = class.create(function(mqttServer)
   function mqttServer:initialize()
     logger:finer('initialize(...)')
     self.clients = {}
+    self.retained = {}
     self.tcpServer = TcpSocket:new()
     local server = self
     function self.tcpServer:onAccept(tcpClient)
@@ -703,17 +731,30 @@ local MqttServer = class.create(function(mqttServer)
 
   function mqttServer:registerClient(client)
     self.clients[client:getClientId()] = client
-    -- TODO publish retained packets
   end
 
   function mqttServer:unregisterClient(client)
     self.clients[client:getClientId()] = nil
   end
 
+  function mqttServer:getRetainedMessages()
+    return self.retained
+  end
+
   function mqttServer:publish(topicName, payload, qos, retain, dup, packetId)
     logger:finer('publish("%s", "%s")', topicName, payload)
+    if retain then
+      if payload and #payload > 0 then
+        self.retained[topicName] = {
+          payload = payload,
+          qos = qos or 0,
+        }
+      else
+        self.retained[topicName] = nil
+      end
+    end
     for _, client in pairs(self.clients) do
-      client:publish(topicName, payload, qos, retain, dup, packetId)
+      client:publish(topicName, payload, qos, false, dup, packetId)
     end
   end
 
