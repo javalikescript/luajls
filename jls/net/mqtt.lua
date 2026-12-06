@@ -171,21 +171,29 @@ local MqttClientBase = class.create(function(mqttClientBase)
     return self.keepAlive
   end
 
+  function mqttClientBase:toString()
+    return string.format('MqttClient[%s](id: %s, %p)', self.tcpClient, self.clientId, self)
+  end
+
+  function mqttClientBase:isClosed()
+    return not self.tcpClient or self.tcpClient:isClosed()
+  end
+
   function mqttClientBase:onError(err)
-    logger:fine('onError("%s") %s', err, self.clientId)
+    logger:fine('Error "%s" on %s', err, self)
   end
 
   function mqttClientBase:raiseError(reason)
-    self:close(false)
+    self:onDisconnect()
     self:onError(reason)
   end
 
   function mqttClientBase:onPublish(topicName, payload, qos, retain, dup, packetId)
-    logger:finer('onPublish("%s", "%s", dup: %s, qos: %s, retain: %s, packetId: %s) %s', topicName, payload, dup, qos, retain, packetId, self.clientId)
+    logger:finer('onPublish("%s", "%s", dup: %s, qos: %s, retain: %s, packetId: %s) %s', topicName, payload, dup, qos, retain, packetId, self)
   end
 
   function mqttClientBase:onReadPacket(packetType, packetFlags, data, offset, len)
-    logger:finer('onReadPacket(%s) %s', packetType, self.clientId)
+    logger:finer('onReadPacket(%s) %s', packetType, self)
     if packetType == CONTROL_PACKET_TYPE.PUBLISH then
       local dup = packetFlags & 8 ~= 0
       local qos = (packetFlags >> 1) & 3
@@ -212,15 +220,20 @@ local MqttClientBase = class.create(function(mqttClientBase)
     elseif packetType == CONTROL_PACKET_TYPE.PUBREL then
       local packetId = decodeUInt16(data, offset)
       self:writePacket(CONTROL_PACKET_TYPE.PUBCOMP, encodeUInt16(packetId))
+    elseif packetType == CONTROL_PACKET_TYPE.DISCONNECT then
+      self:onDisconnect()
+    else
+      self:raiseError('unknown packet type '..tostring(packetType))
     end
   end
 
   function mqttClientBase:readStart()
+    logger:finer('readStart() %s', self)
     -- stream implementation that buffers and splits packets
     local buffer = ''
     return self.tcpClient:readStart(function(err, data)
       if err then
-        self:raiseError(err)
+        self:raiseError('read error '..tostring(err))
       elseif data then
         buffer = buffer..data
         while true do
@@ -260,7 +273,7 @@ local MqttClientBase = class.create(function(mqttClientBase)
     local cb, d = Promise.ensureCallback(callback, true)
     self.tcpClient:write(data, function(err)
       if err then
-        self:raiseError(err)
+        self:raiseError('write error '..tostring(err))
       end
       cb(err)
     end)
@@ -268,6 +281,7 @@ local MqttClientBase = class.create(function(mqttClientBase)
   end
 
   function mqttClientBase:writePacket(packetType, data, packetFlags, callback)
+    logger:finer('writePacket(%s, %l, %s) %s', packetType, data, packetFlags, self)
     local packetTypeAndFlags = ((packetType & 0xf) << 4) | ((packetFlags or 0) & 0xf)
     local packet
     if data then
@@ -278,8 +292,19 @@ local MqttClientBase = class.create(function(mqttClientBase)
     return self:write(packet, callback)
   end
 
-  function mqttClientBase:close(callback)
-    return self.tcpClient:close(callback)
+  --- Closes this MQTT client.
+  -- @return a promise that resolves once the client is closed.
+  function mqttClientBase:close()
+    logger:fine('close() %s', self)
+    return self:writePacket(CONTROL_PACKET_TYPE.DISCONNECT):finally(function()
+      return self:onDisconnect()
+    end)
+  end
+
+  function mqttClientBase:onDisconnect()
+    logger:fine('onDisconnect() %s', self)
+    self.tcpClient:readStop()
+    return self.tcpClient:close()
   end
 
   -- Duplicate delivery of a PUBLISH Control Packet, false to indicate this is the first delivery attempt
@@ -287,7 +312,7 @@ local MqttClientBase = class.create(function(mqttClientBase)
   -- Retain flag, will be delivered to future subscribers
   function mqttClientBase:publish(topicName, payload, qos, retain, dup, packetId, callback)
     if logger:isLoggable(logger.FINER) then
-      logger:finer('publish("%s", "%s") %s', topicName, payload, self.clientId)
+      logger:finer('publish("%s", "%s") %s', topicName, payload, self)
       logger:finer('publish dup: %s, qos: %s, retain: %s, packetId: %s', dup, qos, retain, packetId)
     end
     qos = (qos or 0) & 3
@@ -368,16 +393,8 @@ local MqttClient = class.create(MqttClientBase, function(mqttClient, super)
     end)
   end
 
-  --- Closes this MQTT client.
-  -- @return a promise that resolves once the client is closed.
-  function mqttClient:close()
-    return self:writePacket(CONTROL_PACKET_TYPE.DISCONNECT):next(function()
-      return super.close(self)
-    end)
-  end
-
   function mqttClient:onReadPacket(packetType, packetFlags, data, offset, len)
-    logger:finer('onReadPacket()')
+    logger:finer('onReadPacket() %s', self)
     if packetType == CONTROL_PACKET_TYPE.CONNACK then
       local ackFlags = string.byte(data, offset)
       local code = string.byte(data, offset + 1)
@@ -542,6 +559,19 @@ local MqttClientServer = class.create(MqttClientBase, function(mqttClientServer,
     self.server = server
     self.topics = {}
     super.initialize(self, tcp)
+    self.retained = {}
+    for topicName, message in pairs(server:getRetainedMessages()) do
+      self.retained[topicName] = message
+    end
+  end
+
+  function mqttClientServer:relinquish(topicName)
+    self.retained[topicName] = nil
+  end
+
+  function mqttClientServer:onDisconnect()
+    self:unregisterClient()
+    return super.onDisconnect(self)
   end
 
   function mqttClientServer:unregisterClient()
@@ -549,11 +579,6 @@ local MqttClientServer = class.create(MqttClientBase, function(mqttClientServer,
       self.server:unregisterClient(self)
       self.clientId = nil
     end
-  end
-
-  function mqttClientServer:onReadEnded()
-    self:unregisterClient()
-    self:close()
   end
 
   function mqttClientServer:findTopic(topicName)
@@ -572,19 +597,16 @@ local MqttClientServer = class.create(MqttClientBase, function(mqttClientServer,
       pattern = pattern,
       qos = qos
     })
-  end
-
-  function mqttClientServer:publishRetained(topicFilter, qos)
-    local pattern = topicFilterToPattern(topicFilter)
-    logger:finer('publishRetained("%s", qos: %s) "%s"', topicFilter, qos, pattern)
-    for topicName, message in pairs(self.server:getRetainedMessages()) do
-      if string.match(topicName, pattern) then
+    for topicName, message in pairs(self.retained) do
+      local topic = self:findTopic(topicName)
+      if topic then
         local messageQos = math.min(message.qos or 0, qos or 0)
         local packetId = 0
         if messageQos > 0 then
           packetId = self:nextPacketId()
         end
         super.publish(self, topicName, message.payload, messageQos, true, false, packetId)
+        self.retained[topicName] = nil
       end
     end
   end
@@ -597,6 +619,14 @@ local MqttClientServer = class.create(MqttClientBase, function(mqttClientServer,
     end)
   end
 
+  function mqttClientServer:onError(err)
+    if self:isClosed() then
+      logger:fine('Error "%s" on %s', err, self)
+    else
+      logger:warn('Error "%s" on %s', err, self)
+    end
+  end
+
   function mqttClientServer:onPublish(topicName, payload, qos, retain, dup, packetId)
     logger:finer('onPublish("%s", "%s", dup: %s, qos: %s, retain: %s)', topicName, payload, dup, qos, retain)
     self.server:publish(topicName, payload, qos, retain, dup, packetId)
@@ -605,10 +635,10 @@ local MqttClientServer = class.create(MqttClientBase, function(mqttClientServer,
   function mqttClientServer:publish(topicName, payload, qos, retain, dup, packetId)
     local topic = self:findTopic(topicName)
     if topic then
-      logger:finer('publish("%s", "%s") clientId: "%s"', topicName, payload, self.clientId)
+      logger:finer('publish("%s", "%s") %s', topicName, payload, self)
       super.publish(self, topicName, payload, qos, retain, dup, packetId)
     else
-      logger:finer('publish("%s") clientId: "%s" topic not registered', topicName, self.clientId)
+      logger:finer('publish("%s") topic not registered %s', topicName, self)
     end
   end
 
@@ -630,28 +660,22 @@ local MqttClientServer = class.create(MqttClientBase, function(mqttClientServer,
         acknowledgeFlags = acknowledgeFlags | 1
       end
       self:writePacket(CONTROL_PACKET_TYPE.CONNACK, string.char(acknowledgeFlags, CONNECT_CODE.ACCEPTED))
+    elseif not self.clientId then
+      self:raiseError("unconnected client received packet type "..tostring(packetType))
     elseif packetType == CONTROL_PACKET_TYPE.SUBSCRIBE then
       local offsetEnd = offset + len
       local packetId = decodeUInt16(data, offset)
       offset = offset + 2
       local topicFilter
-      local subscriptions = {}
       local returnCodes = ''
       while offset < offsetEnd do
         topicFilter, offset = decodeData(data, offset)
         local qos = math.min(string.byte(data, offset), 2)
         offset = offset + 1
         self:onSubscribe(topicFilter, qos)
-        table.insert(subscriptions, {
-          topicFilter = topicFilter,
-          qos = qos,
-        })
         returnCodes = returnCodes..string.char(qos)
       end
       self:writePacket(CONTROL_PACKET_TYPE.SUBACK, encodeUInt16(packetId)..returnCodes)
-      for _, subscription in ipairs(subscriptions) do
-        self:publishRetained(subscription.topicFilter, subscription.qos)
-      end
     elseif packetType == CONTROL_PACKET_TYPE.UNSUBSCRIBE then
       local offsetEnd = offset + len
       local packetId = decodeUInt16(data, offset)
@@ -662,9 +686,6 @@ local MqttClientServer = class.create(MqttClientBase, function(mqttClientServer,
         self:onUnsubscribe(topicFilter)
       end
       self:writePacket(CONTROL_PACKET_TYPE.UNSUBACK, encodeUInt16(packetId))
-    elseif packetType == CONTROL_PACKET_TYPE.DISCONNECT then
-      self:unregisterClient()
-      self:close()
     elseif packetType == CONTROL_PACKET_TYPE.PINGREQ then
       logger:fine('Ping from client "%s"', self.clientId)
       self:writePacket(CONTROL_PACKET_TYPE.PINGRESP)
@@ -696,10 +717,11 @@ local MqttServer = class.create(function(mqttServer)
     logger:finer('initialize(...)')
     self.clients = {}
     self.retained = {}
+    self.unregisteredClients = {}
     self.tcpServer = TcpSocket:new()
-    local server = self
-    function self.tcpServer:onAccept(tcpClient)
-      local client = MqttClientServer:new(tcpClient, server)
+    self.tcpServer.onAccept = function(_, tcpClient)
+      local client = MqttClientServer:new(tcpClient, self)
+      self.unregisteredClients[client] = system.currentTime()
       client:readStart()
     end
   end
@@ -722,6 +744,17 @@ local MqttServer = class.create(function(mqttServer)
   -- @tparam[opt] function callback an optional callback function to use in place of promise.
   -- @treturn jls.lang.Promise a promise that resolves once the server is closed.
   function mqttServer:close(callback)
+    logger:finer('close()')
+    for client in pairs(self.unregisteredClients) do
+      logger:fine('Closing unregistered client %p', client)
+      client:close()
+    end
+    self.unregisteredClients = {}
+    for clientId, client in pairs(self.clients) do
+      logger:fine('Closing client id %s', clientId)
+      client:close()
+    end
+    self.clients = {}
     return self.tcpServer:close(callback)
   end
 
@@ -731,6 +764,7 @@ local MqttServer = class.create(function(mqttServer)
 
   function mqttServer:registerClient(client)
     self.clients[client:getClientId()] = client
+    self.unregisteredClients[client] = nil
   end
 
   function mqttServer:unregisterClient(client)
@@ -748,13 +782,35 @@ local MqttServer = class.create(function(mqttServer)
         self.retained[topicName] = {
           payload = payload,
           qos = qos or 0,
+          time = system.currentTime()
         }
       else
         self.retained[topicName] = nil
+        for _, client in pairs(self.clients) do
+          client:relinquish(topicName)
+        end
       end
     end
     for _, client in pairs(self.clients) do
       client:publish(topicName, payload, qos, false, dup, packetId)
+    end
+  end
+
+  function mqttServer:cleanup()
+    logger:finer('cleanup()')
+    local time = system.currentTime()
+    local maxTime = time - 3600
+    for client, connectionTime in pairs(self.unregisteredClients) do
+      if connectionTime < maxTime then
+        self.unregisteredClients[client] = nil
+        client:close()
+      end
+    end
+    for clientId, client in pairs(self.clients) do
+      if client:isClosed() then
+        logger:fine('Removing lost client id %s', clientId)
+        self.clients[clientId] = nil
+      end
     end
   end
 
