@@ -662,6 +662,8 @@ local MqttClientServer = class.create(MqttClientBase, function(mqttClientServer,
       self:writePacket(CONTROL_PACKET_TYPE.CONNACK, string.char(acknowledgeFlags, CONNECT_CODE.ACCEPTED))
     elseif not self.clientId then
       self:raiseError("unconnected client received packet type "..tostring(packetType))
+    elseif packetType == CONTROL_PACKET_TYPE.PUBACK then
+      -- nothing to do
     elseif packetType == CONTROL_PACKET_TYPE.SUBSCRIBE then
       local offsetEnd = offset + len
       local packetId = decodeUInt16(data, offset)
